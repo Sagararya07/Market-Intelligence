@@ -66,7 +66,7 @@ export default function DataLibrary() {
       ...rows.map(e => e.map(field => `"${(field || "").toString().replace(/"/g, '""')}"`).join(","))
     ].join("\n");
     
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;

@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { api } from "../lib/api";
-import { Download, File as FileIcon } from "lucide-react";
+import { Download, File as FileIcon, CheckSquare, Square, Archive, FileSpreadsheet, Loader2, Check, Filter } from "lucide-react";
+import JSZip from "jszip";
 
 const ExpandableText = ({ text, className = "max-w-[250px]", isLink = false }: { text: string, className?: string, isLink?: boolean }) => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -32,17 +33,25 @@ const ExpandableText = ({ text, className = "max-w-[250px]", isLink = false }: {
 export default function DataAnalytics() {
   const [files, setFiles] = useState<any[]>([]);
   const [selectedFileId, setSelectedFileId] = useState<string>("");
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [filterDate, setFilterDate] = useState<string>("");
   const [results, setResults] = useState<any[]>([]);
   const [isLoadingResults, setIsLoadingResults] = useState(false);
   const [expandedColumns, setExpandedColumns] = useState({ company: false, decisionMaker: false });
 
+  // Batch download state
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState({ current: 0, total: 0, text: "" });
+
   const fetchFiles = async () => {
     try {
       const data = await api<any>("/imports/files");
-      setFiles(data.files || []);
-      if (data.files && data.files.length > 0) {
-        setSelectedFileId(data.files[0].id);
+      const fetchedFiles = data.files || [];
+      setFiles(fetchedFiles);
+      if (fetchedFiles.length > 0) {
+        setSelectedFileId(fetchedFiles[0].id);
+        // Default select all files for batch download flexibility
+        setSelectedFileIds(fetchedFiles.map((f: any) => f.id));
       }
     } catch (e) {
       console.error("Failed to fetch files", e);
@@ -72,24 +81,55 @@ export default function DataAnalytics() {
     }
   }, [selectedFileId]);
 
+  const filteredFiles = files.filter(f => !filterDate || new Date(f.date).toISOString().split('T')[0] === filterDate);
+
+  const toggleSelectFile = (id: string, e: React.MouseEvent | React.ChangeEvent) => {
+    e.stopPropagation();
+    setSelectedFileIds(prev => 
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSelectAll = () => {
+    const filteredIds = filteredFiles.map(f => f.id);
+    const allFilteredSelected = filteredIds.every(id => selectedFileIds.includes(id));
+
+    if (allFilteredSelected) {
+      // Unselect filtered files
+      setSelectedFileIds(prev => prev.filter(id => !filteredIds.includes(id)));
+    } else {
+      // Select all filtered files
+      const newSelected = new Set([...selectedFileIds, ...filteredIds]);
+      setSelectedFileIds(Array.from(newSelected));
+    }
+  };
+
   const selectedFileObj = files.find(f => f.id === selectedFileId);
   const selectedFileName = selectedFileObj ? selectedFileObj.name : "";
 
-  const downloadCSV = () => {
+  // Helper function to build CSV content
+  const buildCsvContent = (rows: any[], includeSourceCol: boolean = false, defaultSource: string = "") => {
     const headers = [
+      ...(includeSourceCol ? ["Source File"] : []),
       "Enriched Date", "Company Name", "Industries", "Location", "Requirement", "Estimated Budget", "Date Declared", "Source Link", "Company Social Media Links", 
       "Company Website", "Company Contact", "Number of Employees", "Revenue", "Founder Name",
       "CXO's Name", "CXO Email", "CXO Phone", "CXO Social Media", "CXO Other",
       "Eligible (Yes/No)"
     ];
-    const rows = results.map(r => [
+    const formattedRows = rows.map(r => [
+      ...(includeSourceCol ? [r._sourceFileName || defaultSource || ""] : []),
       r.enrichedDate, r.companyName, r.industries, r.location, r.requirement, r.budget, r.requirementDate, r.requirementSource, r.companySocialMedia,
       r.companyWebsite, r.companyContact, r.employees, r.revenue, r.founderName,
       r.cxoName, r.cxoEmail, r.cxoPhone, r.cxoSocialMedia, r.cxoOther,
       r.eligible
     ]);
-    const escapeCsv = (str: any) => `"\$\{String(str || "").replace(/"/g, '""')\}"`;
-    const csvContent = [headers.map(escapeCsv).join(","), ...rows.map(row => row.map(escapeCsv).join(","))].join("\n");
+    const escapeCsv = (str: any) => `"${String(str || "").replace(/"/g, '""')}"`;
+    return "\uFEFF" + [headers.map(escapeCsv).join(","), ...formattedRows.map(row => row.map(escapeCsv).join(","))].join("\n");
+  };
+
+  // Download currently viewed CSV
+  const downloadSingleCSV = () => {
+    const csvContent = buildCsvContent(results, false, selectedFileName);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
@@ -97,74 +137,301 @@ export default function DataAnalytics() {
     link.click();
   };
 
+  // Download selected files combined into a single CSV
+  const downloadCombinedCSV = async () => {
+    if (selectedFileIds.length === 0) return;
+    try {
+      setIsExporting(true);
+      setExportProgress({ current: 0, total: selectedFileIds.length, text: "Preparing records..." });
+
+      let combinedRows: any[] = [];
+      const targetFiles = files.filter(f => selectedFileIds.includes(f.id));
+
+      for (let i = 0; i < targetFiles.length; i++) {
+        const file = targetFiles[i];
+        setExportProgress({ current: i + 1, total: targetFiles.length, text: `Fetching data from ${file.name}...` });
+        
+        let fileResults = [];
+        if (file.id === selectedFileId && results.length > 0) {
+          fileResults = results;
+        } else {
+          const res = await api<any>(`/imports/file/${encodeURIComponent(file.id)}`);
+          fileResults = res.results || [];
+        }
+
+        const rowsWithSource = fileResults.map(r => ({ ...r, _sourceFileName: file.name }));
+        combinedRows = combinedRows.concat(rowsWithSource);
+      }
+
+      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: "Generating combined CSV..." });
+
+      const csvContent = buildCsvContent(combinedRows, true);
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      const dateStr = new Date().toISOString().split('T')[0];
+      link.download = `Lumora_Combined_Export_${targetFiles.length}_files_${dateStr}.csv`;
+      link.click();
+    } catch (e) {
+      console.error("Combined export error", e);
+      alert("Failed to export combined files. Please try again.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // Download selected files as a ZIP containing individual CSVs
+  const downloadZipArchive = async () => {
+    if (selectedFileIds.length === 0) return;
+    try {
+      setIsExporting(true);
+      setExportProgress({ current: 0, total: selectedFileIds.length, text: "Initializing ZIP archive..." });
+
+      const zip = new JSZip();
+      const targetFiles = files.filter(f => selectedFileIds.includes(f.id));
+      const usedNames: Record<string, number> = {};
+
+      for (let i = 0; i < targetFiles.length; i++) {
+        const file = targetFiles[i];
+        setExportProgress({ current: i + 1, total: targetFiles.length, text: `Adding ${file.name} to ZIP...` });
+
+        let fileResults = [];
+        if (file.id === selectedFileId && results.length > 0) {
+          fileResults = results;
+        } else {
+          const res = await api<any>(`/imports/file/${encodeURIComponent(file.id)}`);
+          fileResults = res.results || [];
+        }
+
+        const csvContent = buildCsvContent(fileResults, false, file.name);
+        
+        // Ensure unique file names in ZIP
+        let cleanName = file.name.endsWith(".csv") ? file.name : `${file.name}.csv`;
+        if (usedNames[cleanName]) {
+          usedNames[cleanName]++;
+          cleanName = cleanName.replace(/\.csv$/, `_${usedNames[cleanName]}.csv`);
+        } else {
+          usedNames[cleanName] = 1;
+        }
+
+        zip.file(cleanName, csvContent);
+      }
+
+      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: "Compressing ZIP file..." });
+
+      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(zipBlob);
+      const dateStr = new Date().toISOString().split('T')[0];
+      link.download = `Lumora_Files_Archive_${targetFiles.length}_files_${dateStr}.zip`;
+      link.click();
+    } catch (e) {
+      console.error("ZIP export error", e);
+      alert("Failed to create ZIP archive. Please try again.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const isAllFilteredSelected = filteredFiles.length > 0 && filteredFiles.every(f => selectedFileIds.includes(f.id));
+  const selectedCount = selectedFileIds.length;
+
   return (
     <>
-      <div className="mb-8 flex justify-between items-center">
+      {/* Export Loading Overlay */}
+      {isExporting && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-50 flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-slate-100 text-center">
+            <Loader2 className="w-10 h-10 text-theme-blue animate-spin mx-auto mb-4" />
+            <h3 className="text-lg font-bold text-slate-900 mb-1">Exporting Selected Files</h3>
+            <p className="text-sm text-slate-500 mb-4">{exportProgress.text}</p>
+            <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden mb-2">
+              <div 
+                className="bg-gradient-to-r from-theme-peach to-theme-blue h-full transition-all duration-300"
+                style={{ width: `${exportProgress.total ? (exportProgress.current / exportProgress.total) * 100 : 0}%` }}
+              ></div>
+            </div>
+            <div className="text-xs text-slate-400 font-medium">
+              {exportProgress.current} of {exportProgress.total} files processed
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Data Analytics</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Explore analytics and insights grouped by your uploaded files.
+            Explore analytics, manage uploads, and batch download intelligence exports.
           </p>
         </div>
+
+        {/* Global Multi-file Download Controls */}
+        {selectedCount > 0 && (
+          <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 p-2 rounded-xl">
+            <span className="text-xs font-semibold text-slate-600 px-3 py-1 bg-white rounded-lg border border-slate-200 shadow-2xs">
+              {selectedCount} file{selectedCount > 1 ? 's' : ''} selected
+            </span>
+            <button
+              onClick={downloadCombinedCSV}
+              disabled={isExporting}
+              className="bg-gradient-to-r from-theme-peach to-theme-blue hover:opacity-95 text-slate-900 font-medium text-xs px-3 py-2 rounded-lg transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
+              title="Merge all selected files into one CSV"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" /> Combined CSV
+            </button>
+            <button
+              onClick={downloadZipArchive}
+              disabled={isExporting}
+              className="bg-white hover:bg-slate-100 text-slate-700 font-medium text-xs px-3 py-2 rounded-lg border border-slate-200 transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
+              title="Download separate CSV files in a ZIP archive"
+            >
+              <Archive className="w-3.5 h-3.5 text-theme-blue" /> Download ZIP
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="flex gap-6 items-start">
         {/* Sidebar for Files */}
-        <div className="w-64 bg-white border border-slate-200 rounded-xl shadow-sm p-4 sticky top-6">
-          <h2 className="font-bold text-slate-900 mb-4 flex items-center gap-2">
-            <FileIcon className="w-5 h-5 text-theme-blue" /> Uploaded Files
-          </h2>
-          
-          <div className="mb-4">
-            <label className="block text-xs font-semibold text-slate-500 mb-1">Filter by Upload Date</label>
+        <div className="w-72 bg-white border border-slate-200 rounded-xl shadow-sm p-4 sticky top-6 flex flex-col">
+          <div className="flex items-center justify-between mb-3 pb-3 border-b border-slate-100">
+            <h2 className="font-bold text-slate-900 flex items-center gap-2 text-base">
+              <FileIcon className="w-5 h-5 text-theme-blue" /> Uploaded Files
+            </h2>
+            <span className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-semibold">
+              {files.length}
+            </span>
+          </div>
+
+          {/* Date Filter */}
+          <div className="mb-3">
+            <label className="block text-xs font-semibold text-slate-500 mb-1 flex items-center gap-1">
+              <Filter className="w-3 h-3 text-slate-400" /> Filter by Upload Date
+            </label>
             <input 
               type="date"
-              className="w-full text-sm border-slate-200 rounded-lg p-2 bg-slate-50 text-slate-700 focus:ring-theme-blue focus:border-theme-blue"
+              className="w-full text-xs border-slate-200 rounded-lg p-2 bg-slate-50 text-slate-700 focus:ring-theme-blue focus:border-theme-blue"
               value={filterDate}
               onChange={(e) => setFilterDate(e.target.value)}
             />
             {filterDate && (
               <button 
                 onClick={() => setFilterDate("")}
-                className="text-xs text-theme-blue mt-1 hover:underline"
+                className="text-xs text-theme-blue mt-1 hover:underline block"
               >
-                Clear filter
+                Clear date filter
               </button>
             )}
           </div>
 
+          {/* Select All Toggle */}
+          {files.length > 0 && (
+            <div className="flex items-center justify-between mb-3 px-1 py-1.5 bg-slate-50 border border-slate-100 rounded-lg text-xs">
+              <button 
+                onClick={handleSelectAll}
+                className="flex items-center gap-2 text-slate-700 hover:text-theme-blue font-medium cursor-pointer"
+              >
+                {isAllFilteredSelected ? (
+                  <CheckSquare className="w-4 h-4 text-theme-blue fill-theme-blue/10" />
+                ) : (
+                  <Square className="w-4 h-4 text-slate-400" />
+                )}
+                <span>{isAllFilteredSelected ? "Deselect All" : "Select All"}</span>
+              </button>
+              <span className="text-slate-400 text-[11px]">
+                {selectedCount} of {files.length}
+              </span>
+            </div>
+          )}
+
+          {/* File Cards List */}
           {files.length === 0 ? (
-            <div className="text-sm text-slate-500">No files uploaded yet.</div>
+            <div className="text-sm text-slate-500 p-2">No files uploaded yet.</div>
           ) : (
-            <div className="space-y-2">
-              {(() => {
-                const filtered = files.filter(f => !filterDate || new Date(f.date).toISOString().split('T')[0] === filterDate);
-                if (filtered.length === 0) {
-                  return <div className="text-sm text-slate-500 italic p-2">No files match the selected date.</div>;
-                }
-                return filtered.map(f => (
-                  <button
-                    key={f.id}
-                    onClick={() => setSelectedFileId(f.id)}
-                    className={`w-full text-left p-3 rounded-lg text-sm transition-colors border ${selectedFileId === f.id ? 'border-theme-blue bg-theme-blue/5 text-theme-blue font-medium' : 'border-slate-100 hover:border-slate-200 text-slate-600 hover:bg-slate-50'}`}
-                  >
-                    <div className="truncate mb-1" title={f.name}>{f.name}</div>
-                    <div className="flex flex-col gap-1 text-xs text-slate-400">
-                      <div className="flex justify-between">
-                        <span>{f.count} rows</span>
-                        <span>{new Date(f.date).toLocaleDateString()}</span>
+            <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
+              {filteredFiles.length === 0 ? (
+                <div className="text-xs text-slate-500 italic p-2">No files match the selected date.</div>
+              ) : (
+                filteredFiles.map(f => {
+                  const isChecked = selectedFileIds.includes(f.id);
+                  const isViewed = selectedFileId === f.id;
+
+                  return (
+                    <div
+                      key={f.id}
+                      onClick={() => setSelectedFileId(f.id)}
+                      className={`group relative p-3 rounded-lg text-xs transition-all border cursor-pointer flex gap-2.5 items-start ${
+                        isViewed 
+                          ? 'border-theme-blue bg-theme-blue/5 text-slate-900 shadow-2xs' 
+                          : 'border-slate-100 hover:border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {/* Checkbox for batch selection */}
+                      <div 
+                        onClick={(e) => toggleSelectFile(f.id, e)}
+                        className="pt-0.5 cursor-pointer hover:scale-110 transition-transform"
+                        title={isChecked ? "Deselect file" : "Select file for download"}
+                      >
+                        {isChecked ? (
+                          <CheckSquare className="w-4 h-4 text-theme-blue" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-300 group-hover:text-slate-400" />
+                        )}
                       </div>
-                      <div className="text-right">{new Date(f.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <span className={`truncate font-medium text-xs ${isViewed ? 'text-theme-blue font-semibold' : 'text-slate-800'}`} title={f.name}>
+                            {f.name}
+                          </span>
+                          {isViewed && (
+                            <span className="text-[10px] bg-theme-blue/10 text-theme-blue px-1.5 py-0.2 rounded font-semibold shrink-0">
+                              Viewing
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex justify-between items-center text-[11px] text-slate-400">
+                          <span>{f.count} rows</span>
+                          <span>{new Date(f.date).toLocaleDateString()}</span>
+                        </div>
+                      </div>
                     </div>
-                  </button>
-                ));
-              })()}
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {/* Quick Batch Export Panel in Sidebar Footer */}
+          {selectedCount > 0 && (
+            <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                Batch Download ({selectedCount})
+              </div>
+              <button
+                onClick={downloadCombinedCSV}
+                disabled={isExporting}
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-medium text-xs py-2 px-3 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-theme-peach" />
+                Combined CSV
+              </button>
+              <button
+                onClick={downloadZipArchive}
+                disabled={isExporting}
+                className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium text-xs py-2 px-3 rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Archive className="w-3.5 h-3.5 text-theme-blue" />
+                Download ZIP
+              </button>
             </div>
           )}
         </div>
 
         {/* Main Content area */}
-        <div className="flex-1">
+        <div className="flex-1 min-w-0">
           {isLoadingResults && (
             <div className="bg-white rounded-xl p-12 text-center shadow-sm border border-slate-200 flex flex-col items-center justify-center">
               <div className="w-12 h-12 border-4 border-theme-blue border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
@@ -175,24 +442,37 @@ export default function DataAnalytics() {
 
           {!isLoadingResults && selectedFileId && results.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden mb-12">
-              <div className="p-6 border-b border-slate-200 flex justify-between items-center bg-slate-50">
+              <div className="p-6 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50">
                 <div>
-                  <h2 className="text-lg font-bold text-slate-900">
+                  <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                     File: {selectedFileName}
                   </h2>
-                  <p className="text-sm text-slate-500 mt-1">
+                  <p className="text-sm text-slate-500 mt-0.5">
                     Viewing {results.length} total rows from this specific upload.
                   </p>
                 </div>
-                <div className="flex gap-4 items-center">
+
+                <div className="flex items-center gap-3">
                   <button
-                    className="bg-gradient-to-r from-theme-peach to-theme-blue text-slate-900 shadow-sm font-medium px-4 py-2 rounded-lg transition-colors shadow-sm flex items-center gap-2"
-                    onClick={downloadCSV}
+                    className="bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-medium px-3.5 py-2 rounded-lg transition-colors shadow-2xs flex items-center gap-2 text-sm cursor-pointer"
+                    onClick={downloadSingleCSV}
+                    title="Download only this file"
                   >
-                    <Download className="w-4 h-4" /> Download CSV
+                    <Download className="w-4 h-4 text-theme-blue" /> Download CSV
                   </button>
+
+                  {selectedCount > 0 && (
+                    <button
+                      className="bg-gradient-to-r from-theme-peach to-theme-blue hover:opacity-95 text-slate-900 shadow-2xs font-semibold px-4 py-2 rounded-lg transition-colors flex items-center gap-2 text-sm cursor-pointer"
+                      onClick={downloadCombinedCSV}
+                      title={`Download combined CSV of ${selectedCount} selected files`}
+                    >
+                      <FileSpreadsheet className="w-4 h-4" /> Export Selected ({selectedCount})
+                    </button>
+                  )}
                 </div>
               </div>
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm text-slate-600 whitespace-nowrap">
                   <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 select-none">

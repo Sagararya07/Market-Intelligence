@@ -138,8 +138,8 @@ export default function Imports() {
       r.eligible
     ]);
     const escapeCsv = (str: any) => `"${String(str || "").replace(/"/g, '""')}"`;
-    const csvContent = [headers.map(escapeCsv).join(","), ...rows.map(row => row.map(escapeCsv).join(","))].join("\\n");
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const csvContent = [headers.map(escapeCsv).join(","), ...rows.map(row => row.map(escapeCsv).join(","))].join("\n");
+    const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = `Lumora_${sheetName.replace(/[^a-zA-Z0-9]/g, "_")}.csv`;
@@ -198,7 +198,7 @@ export default function Imports() {
     const escapeCsv = (str: any) => `"${String(str || "").replace(/"/g, '""')}"`;
     const csvContent = [headers.map(escapeCsv).join(","), ...rows.map(row => row.map(escapeCsv).join(","))].join("\n");
     
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = "processed_results.csv";
