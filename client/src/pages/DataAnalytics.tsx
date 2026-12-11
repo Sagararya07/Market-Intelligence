@@ -1,7 +1,18 @@
 import { useState, useEffect } from "react";
 import { api } from "../lib/api";
-import { Download, File as FileIcon, CheckSquare, Square, Archive, FileSpreadsheet, Loader2, Check, Filter } from "lucide-react";
+import { Download, File as FileIcon, CheckSquare, Square, Archive, FileSpreadsheet, Loader2, Check, Filter, Phone } from "lucide-react";
 import JSZip from "jszip";
+
+const PHONE_REGIONS = [
+  { value: "+91", label: "India (+91)", slug: "India" },
+  { value: "+1", label: "United States / Canada (+1)", slug: "US_CA" },
+  { value: "+44", label: "United Kingdom (+44)", slug: "UK" },
+  { value: "+61", label: "Australia (+61)", slug: "Australia" },
+  { value: "+971", label: "UAE (+971)", slug: "UAE" },
+  { value: "+65", label: "Singapore (+65)", slug: "Singapore" },
+];
+
+const KNOWN_PHONE_PREFIXES = PHONE_REGIONS.map(r => r.value);
 
 const ExpandableText = ({ text, className = "max-w-[250px]", isLink = false }: { text: string, className?: string, isLink?: boolean }) => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -35,6 +46,8 @@ export default function DataAnalytics() {
   const [selectedFileId, setSelectedFileId] = useState<string>("");
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [filterDate, setFilterDate] = useState<string>("");
+  const [filterPhonePrefix, setFilterPhonePrefix] = useState<string>("");
+  const [customPhoneQuery, setCustomPhoneQuery] = useState<string>("");
   const [results, setResults] = useState<any[]>([]);
   const [isLoadingResults, setIsLoadingResults] = useState(false);
   const [expandedColumns, setExpandedColumns] = useState({ company: false, decisionMaker: false });
@@ -107,6 +120,55 @@ export default function DataAnalytics() {
   const selectedFileObj = files.find(f => f.id === selectedFileId);
   const selectedFileName = selectedFileObj ? selectedFileObj.name : "";
 
+  const getPhoneCandidates = (r: any): string[] => {
+    return [r.cxoPhone, r.companyContact]
+      .map(v => String(v || "").trim().replace(/^'+/, ""))
+      .filter(v => v && v !== "-" && v.toLowerCase() !== "n/a");
+  };
+
+  const phoneStartsWithPrefix = (phone: string, prefix: string): boolean => {
+    const cleaned = phone.replace(/[\s()-]/g, "");
+    return phone.startsWith(prefix) || cleaned.startsWith(prefix);
+  };
+
+  const matchesPhoneFilter = (r: any): boolean => {
+    if (!filterPhonePrefix) return true;
+    const candidates = getPhoneCandidates(r);
+    if (candidates.length === 0) return false;
+
+    if (filterPhonePrefix === "__other__") {
+      return !candidates.some(phone =>
+        KNOWN_PHONE_PREFIXES.some(prefix => phoneStartsWithPrefix(phone, prefix))
+      );
+    }
+
+    if (filterPhonePrefix === "__custom__") {
+      const q = customPhoneQuery.trim().toLowerCase();
+      if (!q) return true;
+      const qCompact = q.replace(/[\s()-]/g, "");
+      return candidates.some(phone => {
+        const lower = phone.toLowerCase();
+        const compact = lower.replace(/[\s()-]/g, "");
+        return lower.includes(q) || compact.includes(qCompact);
+      });
+    }
+
+    return candidates.some(phone => phoneStartsWithPrefix(phone, filterPhonePrefix));
+  };
+
+  const getPhoneFilterSlug = (): string => {
+    if (!filterPhonePrefix) return "";
+    if (filterPhonePrefix === "__other__") return "Other_Regions_";
+    if (filterPhonePrefix === "__custom__") {
+      const clean = customPhoneQuery.trim().replace(/[^a-zA-Z0-9+]/g, "");
+      return clean ? `Phone_${clean}_` : "";
+    }
+    const found = PHONE_REGIONS.find(p => p.value === filterPhonePrefix);
+    return found ? `${found.slug}_` : "";
+  };
+
+  const filteredResults = results.filter(matchesPhoneFilter);
+
   // Helper function to build CSV content
   const buildCsvContent = (rows: any[], includeSourceCol: boolean = false, defaultSource: string = "") => {
     const headers = [
@@ -129,11 +191,16 @@ export default function DataAnalytics() {
 
   // Download currently viewed CSV
   const downloadSingleCSV = () => {
-    const csvContent = buildCsvContent(results, false, selectedFileName);
+    if (filteredResults.length === 0) {
+      alert("No records match the selected phone filter in this file.");
+      return;
+    }
+    const csvContent = buildCsvContent(filteredResults, false, selectedFileName);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `Lumora_${selectedFileName.replace(/[^a-zA-Z0-9]/g, "_")}.csv`;
+    const regionSlug = getPhoneFilterSlug();
+    link.download = `Lumora_${regionSlug}${selectedFileName.replace(/[^a-zA-Z0-9]/g, "_")}.csv`;
     link.click();
   };
 
@@ -159,18 +226,25 @@ export default function DataAnalytics() {
           fileResults = res.results || [];
         }
 
-        const rowsWithSource = fileResults.map(r => ({ ...r, _sourceFileName: file.name }));
+        const matchedRows = fileResults.filter(matchesPhoneFilter);
+        const rowsWithSource = matchedRows.map(r => ({ ...r, _sourceFileName: file.name }));
         combinedRows = combinedRows.concat(rowsWithSource);
       }
 
-      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: "Generating combined CSV..." });
+      if (combinedRows.length === 0) {
+        alert("No records matched the selected phone filter across the selected files.");
+        return;
+      }
+
+      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: `Generating combined CSV (${combinedRows.length} records)...` });
 
       const csvContent = buildCsvContent(combinedRows, true);
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       const dateStr = new Date().toISOString().split('T')[0];
-      link.download = `Lumora_Combined_Export_${targetFiles.length}_files_${dateStr}.csv`;
+      const regionSlug = getPhoneFilterSlug();
+      link.download = `Lumora_Combined_${regionSlug}${targetFiles.length}_files_${dateStr}.csv`;
       link.click();
     } catch (e) {
       console.error("Combined export error", e);
@@ -190,10 +264,11 @@ export default function DataAnalytics() {
       const zip = new JSZip();
       const targetFiles = files.filter(f => selectedFileIds.includes(f.id));
       const usedNames: Record<string, number> = {};
+      let addedFilesCount = 0;
 
       for (let i = 0; i < targetFiles.length; i++) {
         const file = targetFiles[i];
-        setExportProgress({ current: i + 1, total: targetFiles.length, text: `Adding ${file.name} to ZIP...` });
+        setExportProgress({ current: i + 1, total: targetFiles.length, text: `Scanning ${file.name}...` });
 
         let fileResults = [];
         if (file.id === selectedFileId && results.length > 0) {
@@ -203,7 +278,12 @@ export default function DataAnalytics() {
           fileResults = res.results || [];
         }
 
-        const csvContent = buildCsvContent(fileResults, false, file.name);
+        const matchedRows = fileResults.filter(matchesPhoneFilter);
+        if (filterPhonePrefix && matchedRows.length === 0) {
+          continue;
+        }
+
+        const csvContent = buildCsvContent(matchedRows, false, file.name);
         
         // Ensure unique file names in ZIP
         let cleanName = file.name.endsWith(".csv") ? file.name : `${file.name}.csv`;
@@ -215,15 +295,22 @@ export default function DataAnalytics() {
         }
 
         zip.file(cleanName, csvContent);
+        addedFilesCount++;
       }
 
-      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: "Compressing ZIP file..." });
+      if (addedFilesCount === 0) {
+        alert("No records matched the selected phone filter across the selected files.");
+        return;
+      }
+
+      setExportProgress({ current: targetFiles.length, total: targetFiles.length, text: `Compressing ZIP file (${addedFilesCount} files)...` });
 
       const zipBlob = await zip.generateAsync({ type: "blob" });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(zipBlob);
       const dateStr = new Date().toISOString().split('T')[0];
-      link.download = `Lumora_Files_Archive_${targetFiles.length}_files_${dateStr}.zip`;
+      const regionSlug = getPhoneFilterSlug();
+      link.download = `Lumora_Files_Archive_${regionSlug}${addedFilesCount}_files_${dateStr}.zip`;
       link.click();
     } catch (e) {
       console.error("ZIP export error", e);
@@ -272,11 +359,51 @@ export default function DataAnalytics() {
             <span className="text-xs font-semibold text-slate-600 px-3 py-1 bg-white rounded-lg border border-slate-200 shadow-2xs">
               {selectedCount} file{selectedCount > 1 ? 's' : ''} selected
             </span>
+            <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-2xs">
+              <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <select
+                value={filterPhonePrefix}
+                onChange={(e) => {
+                  setFilterPhonePrefix(e.target.value);
+                  if (e.target.value !== "__custom__") setCustomPhoneQuery("");
+                }}
+                className="text-xs text-slate-700 bg-transparent outline-none cursor-pointer pr-1"
+                title="Filter exported records by phone country code or number"
+              >
+                <option value="">All Regions</option>
+                {PHONE_REGIONS.map(r => (
+                  <option key={r.value} value={r.value}>{r.label}</option>
+                ))}
+                <option value="__other__">Other Regions</option>
+                <option value="__custom__">Custom Phone / Prefix...</option>
+              </select>
+              {filterPhonePrefix === "__custom__" && (
+                <input
+                  type="text"
+                  value={customPhoneQuery}
+                  onChange={(e) => setCustomPhoneQuery(e.target.value)}
+                  placeholder="e.g. +49 or 9876"
+                  className="text-xs border-l border-slate-200 pl-2 w-28 outline-none text-slate-700 bg-transparent"
+                />
+              )}
+              {filterPhonePrefix && (
+                <button
+                  onClick={() => {
+                    setFilterPhonePrefix("");
+                    setCustomPhoneQuery("");
+                  }}
+                  className="text-[11px] text-slate-400 hover:text-slate-700 pl-1 border-l border-slate-200 cursor-pointer"
+                  title="Clear phone filter"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <button
               onClick={downloadCombinedCSV}
               disabled={isExporting}
               className="bg-gradient-to-r from-theme-peach to-theme-blue hover:opacity-95 text-slate-900 font-medium text-xs px-3 py-2 rounded-lg transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
-              title="Merge all selected files into one CSV"
+              title="Merge all matching records from selected files into one CSV"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" /> Combined CSV
             </button>
@@ -284,7 +411,7 @@ export default function DataAnalytics() {
               onClick={downloadZipArchive}
               disabled={isExporting}
               className="bg-white hover:bg-slate-100 text-slate-700 font-medium text-xs px-3 py-2 rounded-lg border border-slate-200 transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
-              title="Download separate CSV files in a ZIP archive"
+              title="Download separate CSV files with matching records in a ZIP archive"
             >
               <Archive className="w-3.5 h-3.5 text-theme-blue" /> Download ZIP
             </button>
@@ -448,7 +575,9 @@ export default function DataAnalytics() {
                     File: {selectedFileName}
                   </h2>
                   <p className="text-sm text-slate-500 mt-0.5">
-                    Viewing {results.length} total rows from this specific upload.
+                    {filterPhonePrefix
+                      ? `Showing ${filteredResults.length} of ${results.length} rows matching the phone filter.`
+                      : `Viewing ${results.length} total rows from this specific upload.`}
                   </p>
                 </div>
 
@@ -529,7 +658,7 @@ export default function DataAnalytics() {
                     </tr>
                   </thead>
                   <tbody>
-                    {results.map((r, i) => (
+                    {filteredResults.map((r, i) => (
                       <tr key={i} className="border-b border-slate-100 hover:bg-slate-50 transition-colors [&>td]:align-top">
                         <td className="px-4 py-3 font-medium text-slate-900 border-r border-slate-100">
                           <ExpandableText text={r.companyName} className="max-w-[200px]" />
@@ -587,10 +716,12 @@ export default function DataAnalytics() {
                         </td>
                       </tr>
                     ))}
-                    {results.length === 0 && (
+                    {filteredResults.length === 0 && (
                       <tr>
                         <td colSpan={15} className="px-4 py-12 text-center text-slate-500">
-                          No results found in this file.
+                          {filterPhonePrefix
+                            ? "No records in this file match the selected phone filter."
+                            : "No results found in this file."}
                         </td>
                       </tr>
                     )}
