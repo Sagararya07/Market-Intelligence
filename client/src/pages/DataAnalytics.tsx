@@ -121,9 +121,17 @@ export default function DataAnalytics() {
   const selectedFileName = selectedFileObj ? selectedFileObj.name : "";
 
   const getPhoneCandidates = (r: any): string[] => {
-    return [r.cxoPhone, r.companyContact]
+    const rawList = Array.isArray(r.allPhones) ? r.allPhones : [];
+    return [...rawList, r.cxoPhone, r.companyContact]
       .map(v => String(v || "").trim().replace(/^'+/, ""))
-      .filter(v => v && v !== "-" && v.toLowerCase() !== "n/a");
+      .filter(v => {
+        if (!v || v === "-") return false;
+        const lower = v.toLowerCase();
+        if (lower === "not provided" || lower === "n/a") return false;
+        const digits = v.replace(/\D/g, "");
+        if (!digits || digits === "15550000000") return false;
+        return true;
+      });
   };
 
   const phoneStartsWithPrefix = (phone: string, prefix: string): boolean => {

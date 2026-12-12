@@ -109,6 +109,41 @@ importRouter.post("/execute", async (req: AuthRequest, res, next) => {
   } catch (e) { next(e); }
 });
 
+const RAW_PHONE_KEYS = [
+  "Mobile Phone",
+  "Work Direct Phone",
+  "Other Phone",
+  "Home Phone",
+  "Company Phone",
+  "Corporate Phone",
+  "Phone"
+];
+
+function collectAllPhones(sources: any[], contactPhone?: string | null): string[] {
+  const seen = new Set<string>();
+  const phones: string[] = [];
+  const add = (val: unknown) => {
+    const str = String(val || "").trim().replace(/^'+/, "");
+    if (!str || str === "-") return;
+    const lower = str.toLowerCase();
+    if (lower === "not provided" || lower === "n/a") return;
+    const digits = str.replace(/\D/g, "");
+    if (!digits || digits === "15550000000") return;
+    if (!seen.has(digits)) {
+      seen.add(digits);
+      phones.push(str);
+    }
+  };
+  add(contactPhone);
+  for (const s of sources) {
+    const raw = (s?.rawData as any) || {};
+    for (const k of RAW_PHONE_KEYS) {
+      add(raw[k]);
+    }
+  }
+  return phones;
+}
+
 importRouter.get("/results", async (req: AuthRequest, res, next) => {
   try {
     const accounts = await prisma.account.findMany({
@@ -120,7 +155,7 @@ importRouter.get("/results", async (req: AuthRequest, res, next) => {
         signals: true,
         intelligence: true,
         assessments: { orderBy: { evaluatedAt: "desc" }, take: 1 },
-        sources: { where: { sourceType: "CSV" }, take: 1 }
+        sources: { where: { sourceType: "CSV" } }
       },
       orderBy: { createdAt: "desc" }
     });
@@ -213,7 +248,8 @@ importRouter.get("/results", async (req: AuthRequest, res, next) => {
           cxoEmail: "Not Provided",
           cxoPhone: "Not Provided",
           cxoSocialMedia: "",
-          cxoOther: "Executive"
+          cxoOther: "Executive",
+          allPhones: collectAllPhones(a.sources, null)
         }];
       }
 
@@ -223,7 +259,8 @@ importRouter.get("/results", async (req: AuthRequest, res, next) => {
         cxoEmail: contact.email || "Not Provided",
         cxoPhone: contact.phone || "Not Provided",
         cxoSocialMedia: contact.linkedinUrl || "",
-        cxoOther: contact.jobTitle || "Executive"
+        cxoOther: contact.jobTitle || "Executive",
+        allPhones: collectAllPhones(a.sources, contact.phone)
       }));
     });
 
@@ -372,7 +409,8 @@ importRouter.get("/file/:jobId", async (req: AuthRequest, res, next) => {
           cxoEmail: "Not Provided",
           cxoPhone: "Not Provided",
           cxoSocialMedia: "",
-          cxoOther: "Executive"
+          cxoOther: "Executive",
+          allPhones: collectAllPhones([source], null)
         }];
       }
 
@@ -382,7 +420,8 @@ importRouter.get("/file/:jobId", async (req: AuthRequest, res, next) => {
         cxoEmail: c.email || "Not Provided",
         cxoPhone: c.phone || "Not Provided",
         cxoSocialMedia: c.linkedinUrl || "",
-        cxoOther: c.jobTitle || "Executive"
+        cxoOther: c.jobTitle || "Executive",
+        allPhones: collectAllPhones([source], c.phone)
       }));
     });
 

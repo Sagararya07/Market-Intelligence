@@ -42,6 +42,7 @@ export default function Imports() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingMessage, setProcessingMessage] = useState("");
   const [results, setResults] = useState<any[]>([]);
+  const [fileStats, setFileStats] = useState<{ fileCount: number; totalCsvRows: number }>({ fileCount: 0, totalCsvRows: 0 });
   const [isLoadingResults, setIsLoadingResults] = useState(true);
   const [expandedColumns, setExpandedColumns] = useState({ company: false, decisionMaker: false });
   const [filterDate, setFilterDate] = useState("");
@@ -90,8 +91,14 @@ export default function Imports() {
   const fetchResults = async () => {
     try {
       setIsLoadingResults(true);
-      const data = await api<any>("/imports/results");
+      const [data, filesData] = await Promise.all([
+        api<any>("/imports/results"),
+        api<any>("/imports/files").catch(() => ({ files: [] }))
+      ]);
       setResults(data.results || []);
+      const uploadedFiles = filesData.files || [];
+      const totalCsvRows = uploadedFiles.reduce((sum: number, f: any) => sum + (Number(f.count) || 0), 0);
+      setFileStats({ fileCount: uploadedFiles.length, totalCsvRows });
     } catch (e) {
       console.error("Failed to fetch results", e);
     } finally {
@@ -146,8 +153,97 @@ export default function Imports() {
     link.click();
   };
 
-  const filteredResults = results.filter(r => {
-    if (viewingSheet) {
+  const PHONE_REGIONS = [
+    { value: "+91", label: "India (+91)", short: "India" },
+    { value: "+1", label: "United States / Canada (+1)", short: "US / CA" },
+    { value: "+44", label: "United Kingdom (+44)", short: "UK" },
+    { value: "+61", label: "Australia (+61)", short: "Australia" },
+    { value: "+971", label: "UAE (+971)", short: "UAE" },
+    { value: "+65", label: "Singapore (+65)", short: "Singapore" },
+  ];
+  const KNOWN_PHONE_PREFIXES = PHONE_REGIONS.map(p => p.value);
+
+  const getPhoneCandidates = (r: any): string[] => {
+    const rawList = Array.isArray(r.allPhones) ? r.allPhones : [];
+    return [...rawList, r.cxoPhone, r.companyContact]
+      .map(v => String(v || "").trim().replace(/^'+/, ""))
+      .filter(v => {
+        if (!v || v === "-") return false;
+        const lower = v.toLowerCase();
+        if (lower === "not provided" || lower === "n/a") return false;
+        const digits = v.replace(/\D/g, "");
+        if (!digits || digits === "15550000000") return false;
+        return true;
+      });
+  };
+
+  const phoneStartsWithPrefix = (phone: string, prefix: string): boolean => {
+    const cleaned = phone.replace(/[\s()-]/g, "");
+    return phone.startsWith(prefix) || cleaned.startsWith(prefix);
+  };
+
+  const getMatchingPhoneKey = (r: any, prefix: string): string | null => {
+    const candidates = getPhoneCandidates(r);
+    if (prefix === "__none__") {
+      return candidates.length === 0 ? "__none__" : null;
+    }
+    if (prefix === "__other__") {
+      const other = candidates.find(phone => !KNOWN_PHONE_PREFIXES.some(kp => phoneStartsWithPrefix(phone, kp)));
+      return other ? other.replace(/\D/g, "") : null;
+    }
+    for (const phone of candidates) {
+      if (phoneStartsWithPrefix(phone, prefix)) {
+        return phone.replace(/\D/g, "");
+      }
+    }
+    return null;
+  };
+
+  // Compute project-wide analytics summary
+  const regionBreakdown = PHONE_REGIONS.map(region => {
+    const seen = new Set<string>();
+    let totalMatches = 0;
+    for (const r of results) {
+      const key = getMatchingPhoneKey(r, region.value);
+      if (key) {
+        totalMatches++;
+        seen.add(key);
+      }
+    }
+    return {
+      ...region,
+      total: totalMatches,
+      unique: seen.size,
+      duplicates: totalMatches - seen.size,
+    };
+  });
+
+  const otherSeen = new Set<string>();
+  let otherTotal = 0;
+  let noPhoneCount = 0;
+  const allSeenPhones = new Set<string>();
+  let recordsWithPhone = 0;
+
+  for (const r of results) {
+    const candidates = getPhoneCandidates(r);
+    if (candidates.length === 0) {
+      noPhoneCount++;
+    } else {
+      recordsWithPhone++;
+      allSeenPhones.add(candidates[0].replace(/\D/g, ""));
+    }
+    const otherKey = getMatchingPhoneKey(r, "__other__");
+    if (otherKey) {
+      otherTotal++;
+      otherSeen.add(otherKey);
+    }
+  }
+
+  const duplicatePhoneRecords = recordsWithPhone - allSeenPhones.size;
+  const mergedOnImport = Math.max(0, fileStats.totalCsvRows - results.length);
+
+  const rawMatchedResults = results.filter(r => {
+    if (viewingSheet && !filterPhonePrefix) {
       const locParts = (r.location || "United States").split(",");
       const country = locParts[locParts.length - 1].trim();
       const indParts = (r.industries || "Technology").split(",");
@@ -158,11 +254,8 @@ export default function Imports() {
     if (filterDate && !(r.enrichedDate && r.enrichedDate.startsWith(filterDate))) {
       match = false;
     }
-    if (filterPhonePrefix) {
-      const phone = String(r.cxoPhone || r.companyContact || "").trim();
-      if (!phone.startsWith(filterPhonePrefix)) {
-        match = false;
-      }
+    if (filterPhonePrefix && !getMatchingPhoneKey(r, filterPhonePrefix)) {
+      match = false;
     }
     if (metricFilter && r.tags) {
       if (metricFilter === "New Uploads" && !r.tags.isUnprocessed) match = false;
@@ -175,9 +268,20 @@ export default function Imports() {
     return match;
   });
 
+  // Deduplicate by normalized phone number when filtering by phone region
+  const seenPhoneKeys = new Set<string>();
+  const filteredResults = filterPhonePrefix && filterPhonePrefix !== "__none__"
+    ? rawMatchedResults.filter(r => {
+        const key = getMatchingPhoneKey(r, filterPhonePrefix);
+        if (!key || seenPhoneKeys.has(key)) return false;
+        seenPhoneKeys.add(key);
+        return true;
+      })
+    : rawMatchedResults;
+
   const downloadCSV = () => {
     if (!filteredResults.length) {
-      alert("No results to download for this date.");
+      alert("No results to download for the selected filter.");
       return;
     }
     
@@ -198,10 +302,22 @@ export default function Imports() {
     const escapeCsv = (str: any) => `"${String(str || "").replace(/"/g, '""')}"`;
     const csvContent = [headers.map(escapeCsv).join(","), ...rows.map(row => row.map(escapeCsv).join(","))].join("\n");
     
+    const regionLabels: Record<string, string> = {
+      "+91": "India",
+      "+1": "US_CA",
+      "+44": "UK",
+      "+61": "Australia",
+      "+971": "UAE",
+      "+65": "Singapore",
+      "__other__": "Other_Regions",
+      "__none__": "No_Phone",
+    };
+    const regionSuffix = filterPhonePrefix ? `_${regionLabels[filterPhonePrefix] || filterPhonePrefix.replace(/[^a-zA-Z0-9]/g, "")}_unique` : "";
+
     const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = "processed_results.csv";
+    link.download = `processed_results${regionSuffix}.csv`;
     link.click();
   };
 
@@ -483,16 +599,120 @@ export default function Imports() {
         </div>
       )}
 
+      {/* Project Data Analytics Summary */}
+      {!isLoadingResults && results.length > 0 && (
+        <div className="mt-10 bg-white border border-slate-200 rounded-xl shadow-sm p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                <Database className="w-5 h-5 text-theme-blue" /> Combined Data Analytics
+              </h2>
+              <p className="text-sm text-slate-500 mt-0.5">
+                Totals across all uploaded CSV files combined, duplicate counts, and phone region breakdown. Click any region to filter &amp; download below.
+              </p>
+            </div>
+            {filterPhonePrefix && (
+              <button
+                onClick={() => setFilterPhonePrefix("")}
+                className="text-xs font-medium text-theme-blue hover:underline self-start sm:self-center cursor-pointer"
+              >
+                Show All Regions
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
+              <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Uploaded CSV Files</div>
+              <div className="text-2xl font-bold text-slate-900 mt-1">{fileStats.fileCount}</div>
+              <div className="text-xs text-slate-500 mt-1">{fileStats.totalCsvRows.toLocaleString()} total CSV rows</div>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
+              <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide">Combined Records</div>
+              <div className="text-2xl font-bold text-slate-900 mt-1">{results.length.toLocaleString()}</div>
+              <div className="text-xs text-slate-500 mt-1">{allSheets.length} grouped sheets</div>
+            </div>
+            <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-4">
+              <div className="text-xs font-semibold text-amber-700 uppercase tracking-wide">Duplicates Detected</div>
+              <div className="text-2xl font-bold text-amber-900 mt-1">{(mergedOnImport + duplicatePhoneRecords).toLocaleString()}</div>
+              <div className="text-xs text-amber-700/90 mt-1">
+                {mergedOnImport.toLocaleString()} merged · {duplicatePhoneRecords.toLocaleString()} repeated phones
+              </div>
+            </div>
+            <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-4">
+              <div className="text-xs font-semibold text-emerald-700 uppercase tracking-wide">Unique Phone Records</div>
+              <div className="text-2xl font-bold text-emerald-900 mt-1">{allSeenPhones.size.toLocaleString()}</div>
+              <div className="text-xs text-emerald-700/90 mt-1">{noPhoneCount.toLocaleString()} records without phone</div>
+            </div>
+          </div>
+
+          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-3">
+            Records by Phone Region (click to filter)
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            {[
+              ...regionBreakdown,
+              { value: "__other__", label: "Other Regions", short: "Other", total: otherTotal, unique: otherSeen.size, duplicates: otherTotal - otherSeen.size },
+              { value: "__none__", label: "No Phone", short: "No Phone", total: noPhoneCount, unique: noPhoneCount, duplicates: 0 },
+            ].map(region => {
+              const isActive = filterPhonePrefix === region.value;
+              const pct = results.length ? Math.round((region.unique / results.length) * 100) : 0;
+              return (
+                <button
+                  key={region.value}
+                  type="button"
+                  onClick={() => {
+                    const next = isActive ? "" : region.value;
+                    setFilterPhonePrefix(next);
+                    if (next) setViewingSheet(null);
+                  }}
+                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                    isActive
+                      ? "border-theme-blue bg-theme-blue/10 shadow-xs"
+                      : "border-slate-200 bg-white hover:border-theme-blue/50 hover:bg-slate-50"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-xs font-semibold text-slate-700 truncate">{region.short}</span>
+                    <span className="text-[11px] font-medium text-slate-400">{pct}%</span>
+                  </div>
+                  <div className="text-lg font-bold text-slate-900">{region.unique.toLocaleString()}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {region.value === "__none__"
+                      ? "no phone number"
+                      : `${region.total.toLocaleString()} total${region.duplicates > 0 ? ` · ${region.duplicates} dupes` : ""}`}
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-2">
+                    <div
+                      className={`h-full rounded-full ${isActive ? "bg-theme-blue" : "bg-gradient-to-r from-theme-peach to-theme-blue"}`}
+                      style={{ width: `${Math.min(100, pct)}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Results Table */}
       {!isLoadingResults && results.length > 0 && (
-        <div className="mt-12 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden mb-12">
+        <div className="mt-8 bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden mb-12">
           <div className="p-6 border-b border-slate-200 flex justify-between items-center bg-slate-50">
             <div>
               <h2 className="text-lg font-bold text-slate-900">
                 {viewingSheet ? `Processed Results: ${viewingSheet}` : metricFilter ? `Results: ${metricFilter}` : "All Processed Results"}
               </h2>
               <p className="text-sm text-slate-500 mt-1">
-                {viewingSheet ? "Viewing filtered leads from the selected sheet." : metricFilter ? "Viewing filtered results from dashboard." : "View and download your imported and evaluated leads."}
+                {filterPhonePrefix
+                  ? filterPhonePrefix === "__none__"
+                    ? `Showing ${filteredResults.length} record${filteredResults.length === 1 ? "" : "s"} without a phone number.`
+                    : `Showing ${filteredResults.length} unique record${filteredResults.length === 1 ? "" : "s"} across all combined data for ${filterPhonePrefix === "__other__" ? "Other Regions" : filterPhonePrefix}${rawMatchedResults.length > filteredResults.length ? ` (${rawMatchedResults.length - filteredResults.length} duplicate${rawMatchedResults.length - filteredResults.length === 1 ? "" : "s"} removed)` : ""}.`
+                  : viewingSheet
+                    ? "Viewing filtered leads from the selected sheet."
+                    : metricFilter
+                      ? "Viewing filtered results from dashboard."
+                      : "View and download your imported and evaluated leads."}
               </p>
             </div>
             <div className="flex gap-4 items-center">
@@ -509,13 +729,18 @@ export default function Imports() {
                 <select 
                   className="border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-700 outline-none focus:border-theme-blue focus:ring-1 focus:ring-theme-blue"
                   value={filterPhonePrefix}
-                  onChange={(e) => setFilterPhonePrefix(e.target.value)}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setFilterPhonePrefix(value);
+                    if (value) setViewingSheet(null);
+                  }}
                 >
                   <option value="">All Regions</option>
-                  <option value="+91">India (+91)</option>
-                  <option value="+1">United States / Canada (+1)</option>
-                  <option value="+44">United Kingdom (+44)</option>
-                  <option value="+61">Australia (+61)</option>
+                  {PHONE_REGIONS.map(r => (
+                    <option key={r.value} value={r.value}>{r.label}</option>
+                  ))}
+                  <option value="__other__">Other Regions</option>
+                  <option value="__none__">No Phone</option>
                 </select>
                 
                 {(filterDate || filterPhonePrefix || metricFilter) && (
